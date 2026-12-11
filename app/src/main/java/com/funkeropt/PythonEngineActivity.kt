@@ -73,7 +73,7 @@ class PythonEngineActivity : Activity() {
         }
         buildUi()
         sourceTree?.let { showSource(it) }
-        outputTree?.let { outputStatus.text = "مكان النسخة الأصلية: ${DocumentFile.fromTreeUri(this, it)?.name ?: "مجلد محفوظ"}" }
+        outputTree?.let { outputStatus.text = "مجلد الإخراج: ${DocumentFile.fromTreeUri(this, it)?.name ?: "مجلد محفوظ"}" }
         if (stagedMod != null && workspace != null) {
             chooseOutputButton.isEnabled = true
             verifyButton.isEnabled = true
@@ -181,16 +181,16 @@ class PythonEngineActivity : Activity() {
         section("STEP 02", "تنفيذ التحسين")
         val pipeline = card(panel, 0xFF8D7446.toInt()).apply {
             background = rounded(panel, 21)
-            addView(label("ابدأ بالفحص، وبعدها اختار مكان النسخة الاحتياطية.", 11f, muted))
+            addView(label("ابدأ بالفحص، وبعدها اختار مكان النسخة المحسّنة.", 11f, muted))
             scanButton = button("①  فحص المود وإنشاء الخطة") { scanMod() }
             scanButton.isEnabled = sourceTree != null
             addView(scanButton, matchWrap())
-            chooseOutputButton = button("②  اختيار مجلد النسخ الاحتياطية") { pickTree(PICK_OUTPUT, true) }
+            chooseOutputButton = button("②  اختيار مجلد الإخراج") { pickTree(PICK_OUTPUT, true) }
             chooseOutputButton.isEnabled = false
             addView(chooseOutputButton, matchWrap())
-            outputStatus = label("مكان النسخة الأصلية لم يتم اختياره.", 11f, white)
+            outputStatus = label("مجلد الإخراج لم يتم اختياره.", 11f, white)
             addView(outputStatus, matchWrap())
-            applyButton = button("③  حفظ الأصل وتطبيق النسخة المحسّنة") { applyAndExport() }
+            applyButton = button("③  إنشاء نسخة محسّنة") { applyAndExport() }
             applyButton.isEnabled = false
             addView(applyButton, matchWrap())
         }
@@ -282,8 +282,9 @@ class PythonEngineActivity : Activity() {
             }
             PICK_OUTPUT -> {
                 val source = sourceTree ?: return
-                if (overlaps(source, uri)) {
-                    showLog("مكان النسخة الاحتياطية لازم يكون خارج مجلد المود.")
+                val modDoc = resolveSourceFolder(source) ?: return
+                if (isInside(modDoc, uri)) {
+                    showLog("مجلد الإخراج لازم يكون خارج مجلد المود.")
                     return
                 }
                 runCatching {
@@ -293,7 +294,7 @@ class PythonEngineActivity : Activity() {
                 }.onFailure { showLog("تعذر حفظ صلاحية مجلد الإخراج: ${it.message}"); return }
                 outputTree = uri
                 getSharedPreferences("funker_python_engine", MODE_PRIVATE).edit().putString("output_uri", uri.toString()).apply()
-                outputStatus.text = "مكان النسخة الأصلية: ${DocumentFile.fromTreeUri(this, uri)?.name ?: "مجلد محدد"}"
+                outputStatus.text = "مجلد الإخراج: ${DocumentFile.fromTreeUri(this, uri)?.name ?: "مجلد محدد"}"
                 applyButton.isEnabled = stagedMod != null && !hasExported
             }
         }
@@ -388,97 +389,70 @@ class PythonEngineActivity : Activity() {
                 check(payload.optBoolean("ok")) {
                     payload.optString("error", "فشل تطبيق الخطة") + "\n" + payload.optString("log")
                 }
+                if (payload.optBoolean("no_changes")) {
+                    return@runCatching false to "${payload.optString("log")}\n\nلا توجد تغييرات، لذلك لم تُنشأ أي نسخة."
+                }
+                // The source mod is only read. All output goes into a new folder.
                 val original = resolveSourceFolder(sourceUri) ?: error("المود الأصلي غير متاح")
-                val backupRoot = DocumentFile.fromTreeUri(this, outputTree!!) ?: error("مكان النسخة الاحتياطية غير متاح")
-                check(original.isDirectory && backupRoot.isDirectory) { "تأكد إن المود ومجلد النسخ الاحتياطية مجلدان صالحان." }
-                val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
-                val backupName = safeName("${original.name ?: mod.name}_$stamp")
-                val backup = backupRoot.createDirectory(backupName) ?: error("تعذر إنشاء مجلد النسخة الاحتياطية")
-                updateLog("جاري حفظ المود الأصلي في النسخ الاحتياطية...")
+                val outputRoot = DocumentFile.fromTreeUri(this, outputTree!!) ?: error("مجلد الإخراج غير متاح")
+                check(!isInside(original, outputTree!!)) { "مجلد الإخراج لازم يكون خارج مجلد المود." }
+                val finalName = safeName("${original.name ?: mod.name}_opt")
+                val tempName = safeName("${finalName}_incomplete")
+                check(outputRoot.findFile(finalName) == null && outputRoot.findFile(tempName) == null) {
+                    "يوجد بالفعل مجلد باسم $finalName أو $tempName. غيّر اسمه أو اختر مكانًا آخر."
+                }
+                val target = outputRoot.createDirectory(tempName) ?: error("تعذر إنشاء مجلد الإخراج")
                 try {
-                    copySafToSaf(original, backup) { done, total, path ->
-                        updateLog("نسخ الأصل: $done / $total\n$path")
+                    copyLocalToSaf(mod, target, ArrayList()) { done, total, path ->
+                        updateLog("كتابة النسخة المحسّنة: $done / $total\n$path")
                     }
-                    check(countFiles(backup) == countFiles(original) && measureTree(backup) == measureTree(original)) {
-                        "فشل التحقق من النسخة الاحتياطية؛ لم يتم تغيير المود الأصلي."
+                    val expected = mod.walkTopDown().filter { it.isFile }.toList()
+                    check(countFiles(target) == expected.size && measureTree(target) == expected.sumOf { it.length() }) {
+                        "فشل التحقق من النسخة المحسّنة."
                     }
+                    check(target.renameTo(finalName)) { "تعذر تغيير اسم المجلد إلى $finalName" }
                 } catch (e: Exception) {
-                    deleteRecursively(backup)
+                    runCatching { deleteRecursively(target) }
                     throw e
                 }
-                updateLog("النسخة الاحتياطية سليمة. جاري استبدال ملفات المود...")
-                try {
-                    deleteChildren(original)
-                    val created = ArrayList<DocumentFile>()
-                    copyLocalToSaf(mod, original, created) { done, total, path ->
-                        updateLog("استبدال ملفات المود: $done / $total\n$path")
-                    }
-                    val expectedFiles = mod.walkTopDown().filter { it.isFile }.toList()
-                    check(countFiles(original) == expectedFiles.size && measureTree(original) == expectedFiles.sumOf { it.length() }) {
-                        "التحقق من ملفات النسخة المستبدلة لم ينجح."
-                    }
-                } catch (replaceError: Exception) {
-                    updateLog("حدثت مشكلة أثناء الاستبدال. جاري استعادة الأصل...")
-                    runCatching {
-                        deleteChildren(original)
-                        copySafToSaf(backup, original) { _, _, _ -> }
-                    }.onFailure { restoreError ->
-                        throw IllegalStateException("فشل الاستبدال وفشلت الاستعادة التلقائية أيضًا. النسخة الأصلية محفوظة هنا: $backupName. سبب الاستعادة: ${restoreError.message}", replaceError)
-                    }
-                    throw IllegalStateException("فشل الاستبدال، وتمت استعادة المود الأصلي من النسخة الاحتياطية. السبب: ${replaceError.message}", replaceError)
-                }
-                hasApplied = true
-                hasExported = true
-                getSharedPreferences("funker_python_engine", MODE_PRIVATE).edit()
-                    .putBoolean("has_applied", true).putBoolean("has_exported", true).apply()
                 OperationHistory(this).append(OperationHistory(this).newRecord(
-                    operation = "python_apply_replace", modName = original.name ?: mod.name,
-                    startedAt = startedAt, outcome = "success", filesTouched = countFiles(original),
-                    bytesProcessed = measureTree(original)
+                    operation = "python_apply_copy", modName = original.name ?: mod.name,
+                    startedAt = startedAt, outcome = "success", filesTouched = countFiles(target),
+                    bytesProcessed = measureTree(target)
                 ))
-                "${payload.optString("log")}\n\nتم استبدال المود بالنسخة المحسّنة.\nالنسخة الأصلية محفوظة في: ${backupRoot.name}/$backupName"
+                true to "${payload.optString("log")}\n\nالنسخة المحسّنة: ${outputRoot.name}/$finalName\nالمود الأصلي لم يتغير."
             }
             runOnUiThread {
                 setBusy(false, "")
                 logView.text = result.fold(
-                    { hasApplied = true; hasExported = true; restoreButton.isEnabled = true; applyButton.isEnabled = false; "اكتمل تحسين المود واستبداله.\n$it" },
+                    { (exported, text) ->
+                        if (exported) {
+                            hasApplied = true
+                            hasExported = true
+                            getSharedPreferences("funker_python_engine", MODE_PRIVATE).edit()
+                                .putBoolean("has_applied", true).putBoolean("has_exported", true).apply()
+                            restoreButton.isEnabled = true
+                            applyButton.isEnabled = false
+                        }
+                        text
+                    },
                     { "فشل التنفيذ: \n${it.message ?: "خطأ غير معروف"}" }
                 )
             }
         }
     }
 
-    private fun copySafToSaf(source: DocumentFile, destination: DocumentFile, progress: (Int, Int, String) -> Unit) {
-        val total = countFiles(source)
-        var done = 0
-        fun walk(from: DocumentFile, to: DocumentFile) {
-            for (child in from.listFiles()) {
-                val name = safeName(child.name ?: "unnamed")
-                if (child.isDirectory) {
-                    val dir = to.createDirectory(name) ?: error("تعذر إنشاء المجلد $name")
-                    walk(child, dir)
-                } else {
-                    val mime = URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream"
-                    val target = to.createFile(mime, name) ?: error("تعذر إنشاء الملف $name")
-                    contentResolver.openInputStream(child.uri)?.use { input ->
-                        contentResolver.openOutputStream(target.uri, "wt")?.use { output -> input.copyTo(output, 64 * 1024) }
-                            ?: error("تعذرت الكتابة إلى $name")
-                    } ?: error("تعذرت قراءة $name")
-                    done++
-                    if (done % 20 == 0 || done == total) progress(done, total, name)
-                }
-            }
-        }
-        walk(source, destination)
-    }
-
-    private fun deleteChildren(directory: DocumentFile) {
-        directory.listFiles().forEach { deleteRecursively(it) }
-    }
-
     private fun deleteRecursively(document: DocumentFile) {
         if (document.isDirectory) document.listFiles().forEach { deleteRecursively(it) }
         check(document.delete()) { "تعذر حذف ${document.name ?: "عنصر"}" }
+    }
+
+    /** True when the picked output tree is the mod folder itself or inside it. */
+    private fun isInside(mod: DocumentFile, output: Uri): Boolean {
+        if (mod.uri.authority != output.authority) return false
+        val a = android.provider.DocumentsContract.getDocumentId(mod.uri).trimEnd('/')
+        val b = android.provider.DocumentsContract.getTreeDocumentId(output).trimEnd('/')
+        return b == a || b.startsWith("$a/")
     }
 
     private fun runEngineAction(action: String) {
@@ -571,6 +545,7 @@ class PythonEngineActivity : Activity() {
                     val mime = URLConnection.guessContentTypeFromName(child.name) ?: "application/octet-stream"
                     val doc = remote.createFile(mime, child.name) ?: error("تعذر إنشاء ${child.name}")
                     created += doc
+                    check(doc.name == child.name) { "غيّر النظام اسم الملف ${child.name} إلى ${doc.name}" }
                     FileInputStream(child).use { input ->
                         contentResolver.openOutputStream(doc.uri, "wt")?.use { output -> input.copyTo(output, 64 * 1024) }
                             ?: error("تعذر الكتابة إلى ${child.name}")
@@ -607,13 +582,6 @@ class PythonEngineActivity : Activity() {
         }
         return count
     }
-
-    private fun overlaps(first: Uri, second: Uri): Boolean = runCatching {
-        if (first.authority != second.authority) return@runCatching false
-        val a = android.provider.DocumentsContract.getTreeDocumentId(first).trimEnd('/')
-        val b = android.provider.DocumentsContract.getTreeDocumentId(second).trimEnd('/')
-        a == b || a.startsWith("$b/") || b.startsWith("$a/")
-    }.getOrDefault(first == second)
 
     private fun showSource(uri: Uri) {
         sourceStatus.text = "المود: ${selectedModName ?: DocumentFile.fromTreeUri(this, uri)?.name ?: "مجلد محدد"}"

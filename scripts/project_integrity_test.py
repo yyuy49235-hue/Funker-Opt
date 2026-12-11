@@ -48,3 +48,8 @@ for required in ("platforms;android-36", "build-tools;36.0.0", "scripts/project_
         raise SystemExit(f"CI workflow is missing required setup/check: {required}")
 
 print("Project integrity passed: 20 unique themes, shared picker, launcher, and Android SDK CI setup.")
+
+# The source mod must never be cleared or replaced in place.
+if "deleteChildren" in OPTIMIZER.read_text(encoding="utf-8"):
+    raise SystemExit("Optimizer must not clear the source mod folder")
+print("Source-protection check passed.")

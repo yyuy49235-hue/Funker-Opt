@@ -19,3 +19,8 @@ This is the complete Android project source, continued from the uploaded source 
 
 ## Next verification
 Push this source to GitHub and wait for the `Android Debug APK` workflow. Install only the APK artifact from a successful run.
+
+## 0.9.2
+- Apply now writes a new `<mod>_opt` folder; the source mod is only read.
+- No output is created when there is nothing to change.
+- Not compiled locally; verify with GitHub Actions and on device.
